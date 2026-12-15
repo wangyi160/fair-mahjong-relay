@@ -1595,7 +1595,7 @@ mod tests {
         assert_eq!(verdict.verdict_kind, VerdictKind::FraudForfeit);
         assert_eq!(verdict.winner.as_deref(), Some("0x04p2"));
         assert_eq!(verdict.loser.as_deref(), Some("0x04p1"));
-        assert_eq!(verdict.payout_mj, 12); // Dazhong base 6 * stake 2 = 12 MJ
+        assert_eq!(verdict.payout_mj, 36); // Dazhong min win 6 * 3x * stake 2 = 36 MJ
     }
 
     #[tokio::test]
@@ -1633,7 +1633,7 @@ mod tests {
         assert_eq!(verdict.verdict_kind, VerdictKind::TimeoutForfeit);
         assert_eq!(verdict.winner.as_deref(), Some("0x04bob"));
         assert_eq!(verdict.loser.as_deref(), Some("0x04alice"));
-        assert_eq!(verdict.reward_units, 2); // Taiwanese base forfeit = 2
-        assert_eq!(verdict.payout_mj, 20); // 2 * 10 MJ
+        assert_eq!(verdict.reward_units, 3); // Taiwanese min win 1 * 3x = 3
+        assert_eq!(verdict.payout_mj, 30); // 3 * 10 MJ
     }
 }

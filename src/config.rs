@@ -150,14 +150,19 @@ impl RelayConfig {
         cfg
     }
 
-    /// Base penalty units (multiplied by `stake`) awarded to the non-stalling player on a timeout forfeit.
-    pub fn forfeit_base_units(&self, rule: &str) -> u64 {
+    /// Minimum single-opponent winning hand units for each rule before applying the 3x forfeit multiplier.
+    pub fn min_win_units(&self, rule: &str) -> u64 {
         match normalize_rule_code(rule) {
             "dazhong" => 6,   // Dazhong basic win = 6 points
-            "taiwanese" => 2, // Taiwanese base 1 + 1 tai = 2 units
-            "riichi" => 2,    // Riichi ~2000 pts / 1000 = 2 units
-            _ => 1,           // Liaoning 0-fan base win (2^0 = 1 unit)
+            "taiwanese" => 1, // Taiwanese base 1 + 0 tai = 1 unit
+            "riichi" => 1,    // Riichi 1-han 30-fu = 1000 pts / 1000 = 1 unit
+            _ => 1,           // Liaoning 0-fan minimum win (2^0 = 1 unit)
         }
+    }
+
+    /// Penalty units (multiplied by `stake`) awarded to the non-stalling player on a timeout/fraud forfeit (3x minimum win).
+    pub fn forfeit_base_units(&self, rule: &str) -> u64 {
+        self.min_win_units(rule) * 3
     }
 
     /// Verify `X-Majiang-Bot-Token` header for managed platform bots joining an existing human waiting table.

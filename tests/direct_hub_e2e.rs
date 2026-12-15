@@ -174,7 +174,7 @@ async fn direct_matchmaking_timeout_forfeit_and_signed_settlement_webhook() {
     assert_eq!(hooks.len(), 1);
     let verdict = &hooks[0]["verdict"];
     assert_eq!(verdict["verdictKind"].as_str(), Some("TIMEOUT_FORFEIT"));
-    assert_eq!(verdict["payoutMj"].as_u64(), Some(10)); // Liaoning 1 base unit * 10 MJ stake
+    assert_eq!(verdict["payoutMj"].as_u64(), Some(30)); // Liaoning min win 1 * 3x * 10 MJ stake = 30 MJ
     let att = &verdict["attestation"];
     let att_msg = att["message"].as_str().unwrap();
     let att_parts = EthSignatureParts {
