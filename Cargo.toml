@@ -1,0 +1,26 @@
+[package]
+name = "fair-mahjong-relay"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Open-source cryptographic arbiter & timeout relay for Mental Poker (NIST P-256 SRA) Mahjong matches, with optional TEE (Intel TDX / dstack) attestation."
+repository = "https://github.com/wangyi160/fair-mahjong-relay"
+keywords = ["mahjong", "mental-poker", "cryptography", "arbiter", "tee"]
+categories = ["cryptography", "game-development", "web-programming::http-server"]
+
+[dependencies]
+axum = "0.7"
+elliptic-curve = { version = "0.13", features = ["sec1", "arithmetic"] }
+hex = "0.4"
+k256 = { version = "0.13", features = ["ecdsa", "arithmetic"] }
+p256 = { version = "0.13", features = ["arithmetic"] }
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sha3 = "0.10"
+thiserror = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync", "signal", "io-util"] }
+tower-http = { version = "0.5", features = ["cors"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
