@@ -3,9 +3,9 @@ use crate::{
         now_unix_ms, ActionSubmission, ArbiterError, EncryptedMatchState, RegisterGameInput,
         SettlementVerdict, TimerSnapshot, VerdictKind,
     },
-    config::{normalize_rule_code, validate_stake_level, RelayConfig},
+    config::{normalize_rule_code, required_margin_mj, validate_stake_level, RelayConfig},
     crypto::secp::{verify_player_signature, ArbiterSigner, EthSignatureParts},
-    http_client::{get_json_http, post_json_http},
+    http_client::{get_json_http, post_json_http, post_json_http_status},
     rules::scoring::VerifiedScore,
 };
 use axum::{
@@ -146,6 +146,7 @@ pub struct EncryptedRoom {
     pub id: u64,
     pub player1: String,
     pub player2: Option<String>,
+    pub pending_joiner: Option<String>,
     pub player1_game_pubkey: Option<String>,
     pub player2_game_pubkey: Option<String>,
     pub rule_code: String,
@@ -159,6 +160,9 @@ pub struct EncryptedRoom {
     pub webhook_in_flight: bool,
     pub next_webhook_retry_ms: u64,
     pub webhook_attempts: u32,
+    pub escrow_release_pending: bool,
+    pub next_escrow_release_retry_ms: u64,
+    pub escrow_release_attempts: u32,
     pub pair_notify: Arc<Notify>,
 }
 
@@ -181,7 +185,10 @@ impl EncryptedRoom {
     }
 
     pub fn is_waiting(&self) -> bool {
-        self.player2.is_none() && self.start_time_ms.is_none() && self.end_time_ms.is_none()
+        self.player2.is_none()
+            && self.pending_joiner.is_none()
+            && self.start_time_ms.is_none()
+            && self.end_time_ms.is_none()
     }
 
     pub fn is_seated(&self, player: &str) -> bool {
@@ -553,6 +560,10 @@ impl RelayHub {
                     .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
             })
             .or(req.game_id);
+        let force_new = signed
+            .get("forceNew")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let managed_bot = self
             .config
             .verify_bot_admission_token(bot_token_header, target_game_id.is_some());
@@ -562,12 +573,18 @@ impl RelayHub {
             .await?;
 
         let now_ms = now_unix_ms();
+        let mut retired_waiting_gids: Vec<u64> = Vec::new();
         let mut waiting_changed_gid: Option<u64> = None;
         let mut paired_dto_to_broadcast: Option<MajiangGameDto> = None;
         let mut wait_notify_opt: Option<(u64, Arc<Notify>)> = None;
-        let result_dto: MajiangGameDto;
 
-        {
+        enum MatchmakingPlan {
+            ReuseExisting(MajiangGameDto, Option<(u64, Arc<Notify>)>),
+            JoinWaiting { gid: u64, stake: u64 },
+            CreateNew { stake: u64 },
+        }
+
+        let plan = {
             let mut rooms = self.rooms.write().await;
 
             // 1. Retire any abandoned unpaired waiting tables (> empty_waiting_timeout_ms)
@@ -575,44 +592,78 @@ impl RelayHub {
                 if room.end_time_ms.is_none()
                     && room.details.is_empty()
                     && room.player2.is_none()
+                    && room.pending_joiner.is_none()
                     && now_ms.saturating_sub(room.create_time_ms)
                         >= self.config.empty_waiting_timeout_ms
                 {
                     room.end_time_ms = Some(now_ms);
+                    room.escrow_release_pending = self.config.account_api_url.is_some();
+                    retired_waiting_gids.push(room.id);
                     waiting_changed_gid = Some(room.id);
                 }
             }
 
-            // 2. Check if player already has an active unfinished table
-            let existing_id = rooms
-                .values()
-                .filter(|r| r.end_time_ms.is_none() && r.is_seated(&player))
-                .map(|r| r.id)
-                .max();
-
-            if let Some(eid) = existing_id {
-                let room = rooms.get(&eid).expect("just found");
-                if let Some(tid) = target_game_id {
-                    if room.id != tid || room.rule_code != rule {
-                        return Err(hub_err(
-                            StatusCode::BAD_REQUEST,
-                            "player already owns a different encrypted table",
-                        ));
-                    }
-                }
-                result_dto = room.to_dto();
-                if room.player2.is_none() && wait_briefly_for_peer {
-                    wait_notify_opt = Some((room.id, room.pair_notify.clone()));
-                }
+            // 2. Reuse the SAME active table idempotently on poll/resume, while allowing concurrent
+            //    additional matches (`forceNew == true`, different `(rule, stake)`, or joining a different `gameId`),
+            //    each of which locks an additional `16 * stake` MJ margin!
+            let reusable_id = if force_new {
+                None
             } else if let Some(tid) = target_game_id {
-                // 3. Targeted join (e.g. managed bot or specific table join)
+                rooms
+                    .get(&tid)
+                    .filter(|r| r.end_time_ms.is_none() && r.is_seated(&player))
+                    .map(|r| r.id)
+            } else {
+                rooms
+                    .values()
+                    .filter(|r| {
+                        r.end_time_ms.is_none()
+                            && r.is_seated(&player)
+                            && r.rule_code == rule
+                            && r.stake == effective_stake
+                    })
+                    .map(|r| r.id)
+                    .max()
+            };
+
+            if let Some(eid) = reusable_id {
+                let room = rooms.get(&eid).expect("just found");
+                if room.rule_code != rule {
+                    drop(rooms);
+                    for rgid in &retired_waiting_gids {
+                        self.release_margin_on_ledger(*rgid, "waiting_timeout")
+                            .await;
+                    }
+                    return Err(hub_err(
+                        StatusCode::BAD_REQUEST,
+                        "rule does not match existing encrypted table",
+                    ));
+                }
+                let notify_opt = if room.player2.is_none() && wait_briefly_for_peer {
+                    Some((room.id, room.pair_notify.clone()))
+                } else {
+                    None
+                };
+                MatchmakingPlan::ReuseExisting(room.to_dto(), notify_opt)
+            } else if let Some(tid) = target_game_id {
+                // 3. Targeted join (e.g. managed bot or joining a specific waiting table)
                 let Some(room) = rooms.get_mut(&tid) else {
+                    drop(rooms);
+                    for rgid in &retired_waiting_gids {
+                        self.release_margin_on_ledger(*rgid, "waiting_timeout")
+                            .await;
+                    }
                     return Err(hub_err(
                         StatusCode::BAD_REQUEST,
                         "requested encrypted table is no longer waiting",
                     ));
                 };
                 if !room.is_waiting() || room.rule_code != rule || room.player1 == player {
+                    drop(rooms);
+                    for rgid in &retired_waiting_gids {
+                        self.release_margin_on_ledger(*rgid, "waiting_timeout")
+                            .await;
+                    }
                     return Err(hub_err(
                         StatusCode::BAD_REQUEST,
                         "requested encrypted table is no longer waiting",
@@ -620,40 +671,24 @@ impl RelayHub {
                 }
                 if let Some(explicit_stake) = signed_stake {
                     if explicit_stake != room.stake {
+                        drop(rooms);
+                        for rgid in &retired_waiting_gids {
+                            self.release_margin_on_ledger(*rgid, "waiting_timeout")
+                                .await;
+                        }
                         return Err(hub_err(
                             StatusCode::BAD_REQUEST,
                             "stake differs from requested table",
                         ));
                     }
                 }
-                if !managed_bot && account.value_balance < (room.stake as i64) {
-                    return Err(hub_err(
-                        StatusCode::BAD_REQUEST,
-                        format!("insufficient MJ for stake {}", room.stake),
-                    ));
+                room.pending_joiner = Some(player.clone());
+                MatchmakingPlan::JoinWaiting {
+                    gid: room.id,
+                    stake: room.stake,
                 }
-
-                seat_second_player_and_init_arbiter(
-                    room,
-                    player,
-                    Some(account.game_pubkey),
-                    now_ms,
-                    self.config.randomize_dealer,
-                )?;
-                let dto = room.to_dto();
-                room.pair_notify.notify_waiters();
-                paired_dto_to_broadcast = Some(dto.clone());
-                waiting_changed_gid = Some(room.id);
-                result_dto = dto;
             } else {
                 // 4. Open matchmaking by (rule, stake)
-                if !managed_bot && account.value_balance < (effective_stake as i64) {
-                    return Err(hub_err(
-                        StatusCode::BAD_REQUEST,
-                        format!("insufficient MJ for stake {}", effective_stake),
-                    ));
-                }
-
                 let waiting_id = rooms
                     .values()
                     .filter(|r| {
@@ -667,50 +702,118 @@ impl RelayHub {
 
                 if let Some(wid) = waiting_id {
                     let room = rooms.get_mut(&wid).expect("just found waiting room");
-                    seat_second_player_and_init_arbiter(
-                        room,
-                        player,
-                        Some(account.game_pubkey),
-                        now_ms,
-                        self.config.randomize_dealer,
-                    )?;
-                    let dto = room.to_dto();
-                    room.pair_notify.notify_waiters();
-                    paired_dto_to_broadcast = Some(dto.clone());
-                    waiting_changed_gid = Some(room.id);
-                    result_dto = dto;
-                } else {
-                    let gid = self.next_game_id.fetch_add(1, Ordering::SeqCst);
-                    let notify = Arc::new(Notify::new());
-                    let new_room = EncryptedRoom {
-                        id: gid,
-                        player1: player,
-                        player2: None,
-                        player1_game_pubkey: Some(account.game_pubkey),
-                        player2_game_pubkey: None,
-                        rule_code: rule,
-                        stake: effective_stake,
-                        create_time_ms: now_ms,
-                        start_time_ms: None,
-                        end_time_ms: None,
-                        details: Vec::new(),
-                        arbiter_state: None,
-                        settlement_acked: false,
-                        webhook_in_flight: false,
-                        next_webhook_retry_ms: 0,
-                        webhook_attempts: 0,
-                        pair_notify: notify.clone(),
-                    };
-                    let dto = new_room.to_dto();
-                    rooms.insert(gid, new_room);
-                    waiting_changed_gid = Some(gid);
-                    if wait_briefly_for_peer {
-                        wait_notify_opt = Some((gid, notify));
+                    room.pending_joiner = Some(player.clone());
+                    MatchmakingPlan::JoinWaiting {
+                        gid: wid,
+                        stake: room.stake,
                     }
-                    result_dto = dto;
+                } else {
+                    MatchmakingPlan::CreateNew {
+                        stake: effective_stake,
+                    }
                 }
             }
+        };
+
+        for rgid in &retired_waiting_gids {
+            self.release_margin_on_ledger(*rgid, "waiting_timeout")
+                .await;
         }
+
+        let result_dto = match plan {
+            MatchmakingPlan::ReuseExisting(dto, notify_opt) => {
+                wait_notify_opt = notify_opt;
+                dto
+            }
+            MatchmakingPlan::JoinWaiting { gid, stake } => {
+                if !managed_bot {
+                    if let Err(err) = self
+                        .lock_margin_on_ledger(gid, &player, stake, account.value_balance)
+                        .await
+                    {
+                        let mut rooms = self.rooms.write().await;
+                        if let Some(room) = rooms.get_mut(&gid) {
+                            if room.pending_joiner.as_deref() == Some(player.as_str()) {
+                                room.pending_joiner = None;
+                            }
+                        }
+                        return Err(err);
+                    }
+                }
+                let mut rooms = self.rooms.write().await;
+                let Some(room) = rooms.get_mut(&gid) else {
+                    if !managed_bot {
+                        drop(rooms);
+                        self.release_margin_on_ledger(gid, "join_aborted").await;
+                    }
+                    return Err(hub_err(
+                        StatusCode::BAD_REQUEST,
+                        "requested encrypted table is no longer waiting",
+                    ));
+                };
+                room.pending_joiner = None;
+                if room.end_time_ms.is_some() || room.player2.is_some() {
+                    if !managed_bot {
+                        drop(rooms);
+                        self.release_margin_on_ledger(gid, "join_aborted").await;
+                    }
+                    return Err(hub_err(
+                        StatusCode::BAD_REQUEST,
+                        "requested encrypted table is no longer waiting",
+                    ));
+                }
+                seat_second_player_and_init_arbiter(
+                    room,
+                    player,
+                    Some(account.game_pubkey),
+                    now_ms,
+                    self.config.randomize_dealer,
+                )?;
+                let dto = room.to_dto();
+                room.pair_notify.notify_waiters();
+                paired_dto_to_broadcast = Some(dto.clone());
+                waiting_changed_gid = Some(room.id);
+                dto
+            }
+            MatchmakingPlan::CreateNew { stake } => {
+                let gid = self.next_game_id.fetch_add(1, Ordering::SeqCst);
+                if !managed_bot {
+                    self.lock_margin_on_ledger(gid, &player, stake, account.value_balance)
+                        .await?;
+                }
+                let notify = Arc::new(Notify::new());
+                let new_room = EncryptedRoom {
+                    id: gid,
+                    player1: player,
+                    player2: None,
+                    pending_joiner: None,
+                    player1_game_pubkey: Some(account.game_pubkey),
+                    player2_game_pubkey: None,
+                    rule_code: rule,
+                    stake,
+                    create_time_ms: now_ms,
+                    start_time_ms: None,
+                    end_time_ms: None,
+                    details: Vec::new(),
+                    arbiter_state: None,
+                    settlement_acked: false,
+                    webhook_in_flight: false,
+                    next_webhook_retry_ms: 0,
+                    webhook_attempts: 0,
+                    escrow_release_pending: false,
+                    next_escrow_release_retry_ms: 0,
+                    escrow_release_attempts: 0,
+                    pair_notify: notify.clone(),
+                };
+                let dto = new_room.to_dto();
+                self.rooms.write().await.insert(gid, new_room);
+                waiting_changed_gid = Some(gid);
+                if wait_briefly_for_peer {
+                    wait_notify_opt = Some((gid, notify));
+                }
+                dto
+            }
+        };
 
         if let Some(ref paired) = paired_dto_to_broadcast {
             self.broadcast_game(paired).await;
@@ -979,6 +1082,7 @@ impl RelayHub {
     pub async fn run_watchdog_tick(self: &Arc<Self>) {
         let now_ms = now_unix_ms();
         let mut waiting_retired: Vec<u64> = Vec::new();
+        let mut pending_escrow_releases: Vec<u64> = Vec::new();
         let mut newly_ended: Vec<(MajiangGameDetailDto, MajiangGameDto)> = Vec::new();
         let mut pending_webhooks: Vec<u64> = Vec::new();
 
@@ -987,13 +1091,26 @@ impl RelayHub {
             for room in rooms.values_mut() {
                 if room.end_time_ms.is_none()
                     && room.player2.is_none()
+                    && room.pending_joiner.is_none()
                     && room.details.is_empty()
                     && now_ms.saturating_sub(room.create_time_ms)
                         >= self.config.empty_waiting_timeout_ms
                 {
                     room.end_time_ms = Some(now_ms);
+                    room.escrow_release_pending = self.config.account_api_url.is_some();
                     waiting_retired.push(room.id);
+                    if room.escrow_release_pending {
+                        pending_escrow_releases.push(room.id);
+                    }
                     continue;
+                }
+
+                if room.escrow_release_pending
+                    && self.config.account_api_url.is_some()
+                    && room.escrow_release_attempts < 20
+                    && now_ms >= room.next_escrow_release_retry_ms
+                {
+                    pending_escrow_releases.push(room.id);
                 }
 
                 if room.end_time_ms.is_none() && room.player2.is_some() {
@@ -1031,6 +1148,10 @@ impl RelayHub {
             self.broadcast_waiting_changed(Some(gid)).await;
         }
 
+        for gid in pending_escrow_releases {
+            self.release_margin_on_ledger(gid, "waiting_timeout").await;
+        }
+
         for (detail, game_dto) in newly_ended {
             let gid = game_dto.id;
             self.dispatch_settlement_webhook(gid).await;
@@ -1045,6 +1166,128 @@ impl RelayHub {
                 hub.dispatch_settlement_webhook(gid).await;
             });
         }
+    }
+
+    /// Lock `16 * stake` MJ margin for `player` on `(game_id, stake)` via EIP-191 signed arbiter call
+    /// to `{account_api_url}/api/v1/majiang/encrypted_relay/escrow/lock`.
+    pub async fn lock_margin_on_ledger(
+        &self,
+        game_id: u64,
+        player: &str,
+        stake: u64,
+        fallback_balance: i64,
+    ) -> HubResult<()> {
+        let margin_mj = required_margin_mj(stake);
+        let Some(base) = self.config.account_api_url.as_deref() else {
+            if fallback_balance < (margin_mj as i64) {
+                return Err(hub_err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "MJ 保证金不足：进行 {} 倍加密游戏需锁定 {} MJ 保证金，当前可用余额 {} MJ",
+                        stake, margin_mj, fallback_balance
+                    ),
+                ));
+            }
+            return Ok(());
+        };
+
+        let ts = now_unix_ms();
+        let canonical_msg = format!(
+            "FairMahjongEscrowLock/v1\ngameId: {}\nplayer: {}\nstakeMj: {}\nmarginMj: {}\ntimestampMs: {}",
+            game_id, player, stake, margin_mj, ts
+        );
+        let attestation = self
+            .signer
+            .sign_eip191(&canonical_msg)
+            .map_err(|e| hub_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let url = format!("{}/api/v1/majiang/encrypted_relay/escrow/lock", base);
+        let payload = json!({
+            "gameId": game_id,
+            "player": player,
+            "stakeMj": stake,
+            "marginMj": margin_mj,
+            "timestampMs": ts,
+            "attestation": attestation,
+        });
+
+        let (status, body) = post_json_http_status(&url, &payload, Duration::from_secs(4))
+            .await
+            .map_err(|e| {
+                hub_err(
+                    StatusCode::BAD_GATEWAY,
+                    format!("margin escrow service unreachable: {}", e),
+                )
+            })?;
+
+        if (200..300).contains(&status) && body.get("ok").and_then(|v| v.as_bool()).unwrap_or(true)
+        {
+            if let Some(avail) = body.get("availableMj").and_then(|v| v.as_i64()) {
+                if let Some(cached) = self.accounts.write().await.get_mut(player) {
+                    cached.value_balance = avail;
+                    cached.fetched_at_ms = now_unix_ms();
+                }
+            }
+            return Ok(());
+        }
+
+        let err_msg = body
+            .get("message")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                body.get("error")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("MJ 保证金锁定失败 (HTTP {})", status));
+
+        Err(hub_err(StatusCode::BAD_REQUEST, err_msg))
+    }
+
+    /// Release/refund locked `16 * stake` MJ margins for `game_id` (e.g. unpaired waiting timeout).
+    pub async fn release_margin_on_ledger(&self, game_id: u64, reason: &str) -> bool {
+        let Some(base) = self.config.account_api_url.as_deref() else {
+            return true;
+        };
+        let ts = now_unix_ms();
+        let canonical_msg = format!(
+            "FairMahjongEscrowRelease/v1\ngameId: {}\nreason: {}\ntimestampMs: {}",
+            game_id, reason, ts
+        );
+        let Ok(attestation) = self.signer.sign_eip191(&canonical_msg) else {
+            return false;
+        };
+        let url = format!("{}/api/v1/majiang/encrypted_relay/escrow/release", base);
+        let payload = json!({
+            "gameId": game_id,
+            "reason": reason,
+            "timestampMs": ts,
+            "attestation": attestation,
+        });
+        let ok = match post_json_http_status(&url, &payload, Duration::from_secs(4)).await {
+            Ok((status, body)) => {
+                (200..300).contains(&status)
+                    && body.get("ok").and_then(|v| v.as_bool()).unwrap_or(true)
+            }
+            Err(_) => false,
+        };
+        let mut rooms = self.rooms.write().await;
+        if let Some(room) = rooms.get_mut(&game_id) {
+            room.escrow_release_attempts = room.escrow_release_attempts.saturating_add(1);
+            if ok {
+                room.escrow_release_pending = false;
+                info!(
+                    game_id,
+                    reason, "Encrypted margin escrow refunded on ledger"
+                );
+            } else {
+                room.escrow_release_pending = true;
+                room.next_escrow_release_retry_ms = now_unix_ms() + 5_000;
+                warn!(game_id, reason, "Escrow release failed; will retry");
+            }
+        }
+        ok
     }
 
     /// Dispatch EIP-191 signed `SettlementVerdict` + `MajiangGame` snapshot to `settlement_webhook_url`.
@@ -1123,6 +1366,7 @@ impl RelayHub {
                 id: game_id,
                 player1: game.player1.clone(),
                 player2: Some(game.player2.clone()),
+                pending_joiner: None,
                 player1_game_pubkey: game.player1_game_pubkey.clone(),
                 player2_game_pubkey: game.player2_game_pubkey.clone(),
                 rule_code: normalize_rule_code(&game.rule_code).to_string(),
@@ -1136,6 +1380,9 @@ impl RelayHub {
                 webhook_in_flight: false,
                 next_webhook_retry_ms: 0,
                 webhook_attempts: 0,
+                escrow_release_pending: false,
+                next_escrow_release_retry_ms: 0,
+                escrow_release_attempts: 0,
                 pair_notify: Arc::new(Notify::new()),
             }
         });

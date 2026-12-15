@@ -13,6 +13,21 @@ pub async fn get_json_http(url: &str, timeout_dur: Duration) -> Result<(u16, Val
         .map_err(|_| "HTTP GET timed out".to_string())?
 }
 
+/// Minimal zero-dependency async HTTP/1.1 JSON POST client returning `(status_code, body)`
+/// so callers can inspect structured error messages on `4xx` responses (e.g. insufficient MJ margin).
+pub async fn post_json_http_status(
+    url: &str,
+    payload: &Value,
+    timeout_dur: Duration,
+) -> Result<(u16, Value), String> {
+    tokio::time::timeout(
+        timeout_dur,
+        send_http_json_inner("POST", url, Some(payload)),
+    )
+    .await
+    .map_err(|_| "HTTP POST timed out".to_string())?
+}
+
 /// Minimal zero-dependency async HTTP/1.1 JSON POST client over `tokio::net::TcpStream`
 /// for local/enclave sidecars (`riichi-bot /v1/hule`, signed settlement webhook, TTS, and `dstack tappd`).
 pub async fn post_json_http(
@@ -20,12 +35,7 @@ pub async fn post_json_http(
     payload: &Value,
     timeout_dur: Duration,
 ) -> Result<Value, String> {
-    let (status, val) = tokio::time::timeout(
-        timeout_dur,
-        send_http_json_inner("POST", url, Some(payload)),
-    )
-    .await
-    .map_err(|_| "HTTP POST timed out".to_string())??;
+    let (status, val) = post_json_http_status(url, payload, timeout_dur).await?;
     if !(200..300).contains(&status) {
         return Err(format!("HTTP status {}", status));
     }

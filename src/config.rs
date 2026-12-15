@@ -2,6 +2,11 @@ use serde::{Deserialize, Serialize};
 use std::{env, fs, path::Path};
 
 pub const VALID_STAKES: [u64; 6] = [1, 10, 100, 1_000, 10_000, 100_000];
+pub const ENCRYPTED_MARGIN_MULTIPLIER: u64 = 16;
+
+pub fn required_margin_mj(stake: u64) -> u64 {
+    stake.saturating_mul(ENCRYPTED_MARGIN_MULTIPLIER)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,7 +51,7 @@ impl Default for RelayConfig {
     fn default() -> Self {
         Self {
             bind_addr: "0.0.0.0:8098".to_string(),
-            crypto_step_timeout_ms: 20_000,
+            crypto_step_timeout_ms: 30_000,
             turn_decision_timeout_ms: 30_000,
             show_ack_timeout_ms: 8_000,
             empty_waiting_timeout_ms: 300_000,

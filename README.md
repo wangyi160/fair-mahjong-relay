@@ -61,7 +61,8 @@ Without an independent open-source arbiter relay, two fatal attacks exist:
    - Any mismatch or non-winning shape triggers an immediate **`FRAUD_FORFEIT`** penalty.
 4. **Authoritative Multi-Rule Mahjong Scoring (四大麻将规则独立算番)**
    - Independently computes and overwrites the authoritative winning score across **Liaoning (`liaoning`, $2^{\text{fan}}$)**, **Taiwanese 16-Tile (`taiwanese`, 17-tile 5-set decomposition + full tai table)**, **Dazhong (`dazhong`)**, and **Japanese Riichi (`riichi`, built-in yaku engine + optional `majiang-core` `/v1/hule` cross-verification)**.
-5. **EIP-191 Arbiter Attestation & Optional TEE (`dstack` / Intel TDX)**
+5. **16× Stake `MJ` Margin Escrow & EIP-191 Arbiter Attestation (16 倍底注保证金锁定与裁判签名)**
+   - Before seating any human player into an encrypted match of stake `S` `MJ`, locks **`16 × S` `MJ`** margin on the account ledger via EIP-191 signed `FairMahjongEscrowLock/v1` (concurrent matches deduct additional `16 × S` `MJ` margins; entry is rejected when available `MJ < 16 × S`), and automatically refunds unpaired timed-out tables via `FairMahjongEscrowRelease/v1`.
    - Signs every terminal verdict with a canonical EIP-191 `secp256k1` signature (`FairMahjongArbiterAttestation/v1`) verifiable by ledger webhooks, clients, or Arbitrum One smart contracts (`ecrecover`).
    - Runs standalone on any Linux/Windows/macOS server (`mode: "software-open-source"`), or inside an **Intel TDX / Phala `dstack`** enclave (`docker-compose.tee.yml`) exposing hardware remote attestation quotes at `GET /v1/attestation`.
 
@@ -75,7 +76,7 @@ cargo test
 
 # Run the direct encrypted relay hub (defaults to 0.0.0.0:8098)
 RELAY_BIND_ADDR=0.0.0.0:8098 \
-RELAY_CRYPTO_STEP_TIMEOUT_MS=20000 \
+RELAY_CRYPTO_STEP_TIMEOUT_MS=30000 \
 RELAY_TURN_DECISION_TIMEOUT_MS=30000 \
 RELAY_SHOW_ACK_TIMEOUT_MS=8000 \
 cargo run --release
@@ -86,7 +87,7 @@ cargo run --release
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `RELAY_BIND_ADDR` | `0.0.0.0:8098` | Direct HTTP + WebSocket listen socket (`host:port`) |
-| `RELAY_CRYPTO_STEP_TIMEOUT_MS` | `20000` | Deadline (ms) for automated crypto steps (`enc`, `enc2`, `init`, `take`, kong `pretake`) |
+| `RELAY_CRYPTO_STEP_TIMEOUT_MS` | `30000` | Deadline (ms) for automated crypto steps (`enc`, `enc2`, `init`, `take`, kong `pretake`) |
 | `RELAY_TURN_DECISION_TIMEOUT_MS` | `30000` | Deadline (ms) for human decisions (`output` discard, `chi`/`peng`/`gang`/`show`/`pretake` pass) |
 | `RELAY_SHOW_ACK_TIMEOUT_MS` | `8000` | Grace window (ms) after verified `show` before auto-finalizing without loser's `hu` |
 | `RELAY_EMPTY_WAITING_TIMEOUT_MS` | `300000` | Timeout (ms) before retiring an unpaired 1-player waiting table |
