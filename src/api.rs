@@ -8,39 +8,42 @@ use crate::{
     },
     config::RelayConfig,
     crypto::secp::ArbiterSigner,
+    relay_hub::{
+        create_game_detail_http_handler, finalize_room_if_expired, get_active_game_http_handler,
+        get_game_details_by_game_http_handler, get_single_game_detail_http_handler,
+        get_single_game_http_handler, list_all_game_details_http_handler, list_games_http_handler,
+        start_game_http_handler, waiting_games_http_handler, ws_majiang_handler,
+        MajiangGameDetailDto, RelayHub,
+    },
     rules::scoring::VerifiedScore,
 };
 use axum::{
-    extract::{Path, State},
+    extract::{FromRef, Path, State},
     http::StatusCode,
     response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, sync::Arc};
-use tokio::sync::RwLock;
+use std::sync::Arc;
 use tower_http::cors::CorsLayer;
-
-pub struct AppEntry {
-    pub state: EncryptedMatchState,
-    pub settlement_acked: bool,
-}
 
 #[derive(Clone)]
 pub struct AppState {
-    pub config: RelayConfig,
-    pub signer: ArbiterSigner,
-    pub games: Arc<RwLock<HashMap<u64, AppEntry>>>,
+    pub hub: Arc<RelayHub>,
 }
 
 impl AppState {
     pub fn new(config: RelayConfig, signer: ArbiterSigner) -> Self {
         Self {
-            config,
-            signer,
-            games: Arc::new(RwLock::new(HashMap::new())),
+            hub: RelayHub::new(config, signer),
         }
+    }
+}
+
+impl FromRef<AppState> for Arc<RelayHub> {
+    fn from_ref(input: &AppState) -> Self {
+        input.hub.clone()
     }
 }
 
@@ -100,6 +103,7 @@ fn map_arbiter_err(err: ArbiterError) -> (StatusCode, Json<ErrorBody>) {
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        // === Health & TEE / Arbiter Verification API ===
         .route("/health", get(health_handler))
         .route("/v1/attestation", get(attestation_handler))
         .route("/v1/games", post(sync_game_handler))
@@ -116,32 +120,48 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/v1/expired", get(sweep_expired_handler))
         .route("/v1/verify-transcript", post(verify_transcript_handler))
+        // === Direct Encrypted Gameplay & WebSocket Relay Hub (Browser & Bot Direct Access) ===
+        .route("/ws/majiang", get(ws_majiang_handler))
+        .route("/api/v1/majiang/start_game", post(start_game_http_handler))
+        .route("/api/v1/majiang/waiting", get(waiting_games_http_handler))
+        .route("/api/v1/majiang/games", get(list_games_http_handler))
+        .route(
+            "/api/v1/majiang/game/:game_id",
+            get(get_single_game_http_handler),
+        )
+        .route(
+            "/api/v1/majiang/game/active/:player",
+            get(get_active_game_http_handler),
+        )
+        .route(
+            "/api/v1/majiang/game_detail",
+            post(create_game_detail_http_handler),
+        )
+        .route(
+            "/api/v1/majiang/game_details",
+            get(list_all_game_details_http_handler),
+        )
+        .route(
+            "/api/v1/majiang/game_details/:game_id",
+            get(get_game_details_by_game_http_handler),
+        )
+        .route(
+            "/api/v1/majiang/game_detail/:game_id/:round",
+            get(get_single_game_detail_http_handler),
+        )
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
 
 async fn health_handler(State(app): State<AppState>) -> impl IntoResponse {
-    let games = app.games.read().await;
-    let total = games.len();
-    let finalized = games.values().filter(|g| g.state.verdict.is_some()).count();
-    Json(serde_json::json!({
-        "ok": true,
-        "service": "fair-mahjong-relay",
-        "version": env!("CARGO_PKG_VERSION"),
-        "arbiterAddress": app.signer.address_hex(),
-        "arbiterPubkey": app.signer.pubkey_hex(),
-        "trackedGames": total,
-        "activeGames": total.saturating_sub(finalized),
-        "finalizedGames": finalized,
-        "config": app.config,
-    }))
+    Json(app.hub.stats_json().await)
 }
 
 async fn attestation_handler(State(app): State<AppState>) -> Json<AttestationReport> {
     let report = build_attestation_report(
-        app.signer.address_hex(),
-        app.signer.pubkey_hex(),
-        app.config.tee_attestation_url.as_deref(),
+        app.hub.signer.address_hex(),
+        app.hub.signer.pubkey_hex(),
+        app.hub.config.tee_attestation_url.as_deref(),
     )
     .await;
     Json(report)
@@ -151,42 +171,12 @@ async fn sync_game_handler(
     State(app): State<AppState>,
     Json(req): Json<SyncGameRequest>,
 ) -> Result<Json<TimerSnapshot>, (StatusCode, Json<ErrorBody>)> {
-    let now_ms = now_unix_ms();
-    let game_id = req.game.game_id;
-    let mut map = app.games.write().await;
-    match map.entry(game_id) {
-        std::collections::hash_map::Entry::Vacant(v) => {
-            let st = EncryptedMatchState::new(req.game, now_ms).map_err(map_arbiter_err)?;
-            v.insert(AppEntry {
-                state: st,
-                settlement_acked: false,
-            });
-        }
-        std::collections::hash_map::Entry::Occupied(mut o) => {
-            let entry = o.get_mut();
-            if entry.state.player1_game_pubkey.is_none() {
-                entry.state.player1_game_pubkey = req.game.player1_game_pubkey;
-            }
-            if entry.state.player2_game_pubkey.is_none() {
-                entry.state.player2_game_pubkey = req.game.player2_game_pubkey;
-            }
-        }
-    }
-
-    let entry = map.get_mut(&game_id).expect("just inserted");
-    let mut sorted_actions = req.actions;
-    sorted_actions.sort_by_key(|a| a.round);
-    for act in sorted_actions {
-        if act.round > entry.state.last_round && entry.state.verdict.is_none() {
-            entry
-                .state
-                .ingest_action(act, &app.config, &app.signer)
-                .await
-                .map_err(map_arbiter_err)?;
-        }
-    }
-
-    Ok(Json(entry.state.timer_snapshot(&app.config, now_ms)))
+    let snap = app
+        .hub
+        .sync_or_register_external_game(req.game, req.actions)
+        .await
+        .map_err(map_arbiter_err)?;
+    Ok(Json(snap))
 }
 
 async fn get_game_handler(
@@ -194,14 +184,23 @@ async fn get_game_handler(
     Path(game_id): Path<u64>,
 ) -> Result<Json<TimerSnapshot>, (StatusCode, Json<ErrorBody>)> {
     let now_ms = now_unix_ms();
-    let map = app.games.read().await;
-    let entry = map.get(&game_id).ok_or_else(|| {
+    let rooms = app.hub.rooms.read().await;
+    let room = rooms.get(&game_id).ok_or_else(|| {
         err_response(
             StatusCode::NOT_FOUND,
             format!("encrypted game {} is not registered on relay", game_id),
         )
     })?;
-    Ok(Json(entry.state.timer_snapshot(&app.config, now_ms)))
+    let st = room.arbiter_state.as_ref().ok_or_else(|| {
+        err_response(
+            StatusCode::CONFLICT,
+            format!(
+                "encrypted game {} is still waiting for a second player",
+                game_id
+            ),
+        )
+    })?;
+    Ok(Json(st.timer_snapshot(&app.hub.config, now_ms)))
 }
 
 async fn ingest_action_handler(
@@ -210,22 +209,45 @@ async fn ingest_action_handler(
     Json(sub): Json<ActionSubmission>,
 ) -> Result<Json<ActionIngestResponse>, (StatusCode, Json<ErrorBody>)> {
     let is_show = sub.action.trim() == "show";
-    let mut map = app.games.write().await;
-    let entry = map.get_mut(&game_id).ok_or_else(|| {
+    let round = sub.round;
+    let turn = sub.turn.clone();
+    let action = sub.action.clone();
+    let content = sub.content.clone();
+
+    let mut rooms = app.hub.rooms.write().await;
+    let room = rooms.get_mut(&game_id).ok_or_else(|| {
         err_response(
             StatusCode::NOT_FOUND,
             format!("encrypted game {} is not registered on relay", game_id),
         )
     })?;
-    let snapshot = entry
-        .state
-        .ingest_action(sub, &app.config, &app.signer)
+    let st = room.arbiter_state.as_mut().ok_or_else(|| {
+        err_response(
+            StatusCode::CONFLICT,
+            format!("encrypted game {} is not yet paired", game_id),
+        )
+    })?;
+    let prev_round = st.last_round;
+    let snapshot = st
+        .ingest_action(sub, &app.hub.config, &app.hub.signer)
         .await
         .map_err(map_arbiter_err)?;
 
+    if round > prev_round {
+        room.details.push(MajiangGameDetailDto {
+            game_id,
+            round,
+            turn,
+            action,
+            content,
+        });
+    }
+    if snapshot.finalized && room.end_time_ms.is_none() {
+        room.end_time_ms = Some(now_unix_ms());
+    }
+
     let verified_show_score = if is_show && snapshot.verdict.is_none() {
-        // Expose verified authoritative score immediately when `show` succeeds
-        entry.state.adjudicate_preview_show_score()
+        st.adjudicate_preview_show_score()
     } else {
         snapshot
             .verdict
@@ -245,31 +267,43 @@ async fn adjudicate_game_handler(
     body: Option<Json<AdjudicateRequest>>,
 ) -> Result<Json<TimerSnapshot>, (StatusCode, Json<ErrorBody>)> {
     let now_ms = body.and_then(|b| b.now_ms).unwrap_or_else(now_unix_ms);
-    let mut map = app.games.write().await;
-    let entry = map.get_mut(&game_id).ok_or_else(|| {
-        err_response(
-            StatusCode::NOT_FOUND,
-            format!("encrypted game {} is not registered on relay", game_id),
-        )
-    })?;
-    let _ = entry
-        .state
-        .adjudicate_if_expired(&app.config, now_ms, &app.signer);
-    Ok(Json(entry.state.timer_snapshot(&app.config, now_ms)))
+    let (snap, broadcast_pair) = {
+        let mut rooms = app.hub.rooms.write().await;
+        let room = rooms.get_mut(&game_id).ok_or_else(|| {
+            err_response(
+                StatusCode::NOT_FOUND,
+                format!("encrypted game {} is not registered on relay", game_id),
+            )
+        })?;
+        let pair = finalize_room_if_expired(room, &app.hub.config, now_ms, &app.hub.signer);
+        let st = room.arbiter_state.as_ref().ok_or_else(|| {
+            err_response(
+                StatusCode::CONFLICT,
+                format!("encrypted game {} is not yet paired", game_id),
+            )
+        })?;
+        (st.timer_snapshot(&app.hub.config, now_ms), pair)
+    };
+    if let Some((detail, game_dto)) = broadcast_pair {
+        app.hub.dispatch_settlement_webhook(game_id).await;
+        app.hub.broadcast_game_detail(&detail).await;
+        app.hub.broadcast_game(&game_dto).await;
+    }
+    Ok(Json(snap))
 }
 
 async fn ack_settlement_handler(
     State(app): State<AppState>,
     Path(game_id): Path<u64>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ErrorBody>)> {
-    let mut map = app.games.write().await;
-    let entry = map.get_mut(&game_id).ok_or_else(|| {
+    let mut rooms = app.hub.rooms.write().await;
+    let room = rooms.get_mut(&game_id).ok_or_else(|| {
         err_response(
             StatusCode::NOT_FOUND,
             format!("encrypted game {} not found", game_id),
         )
     })?;
-    entry.settlement_acked = true;
+    room.settlement_acked = true;
     Ok(Json(serde_json::json!({
         "ok": true,
         "gameId": game_id,
@@ -279,18 +313,27 @@ async fn ack_settlement_handler(
 
 async fn sweep_expired_handler(State(app): State<AppState>) -> Json<ExpiredSweepResponse> {
     let now_ms = now_unix_ms();
-    let mut map = app.games.write().await;
     let mut verdicts = Vec::new();
-    for entry in map.values_mut() {
-        if entry.settlement_acked {
-            continue;
+    let mut newly_ended = Vec::new();
+    {
+        let mut rooms = app.hub.rooms.write().await;
+        for room in rooms.values_mut() {
+            if room.settlement_acked || room.player2.is_none() {
+                continue;
+            }
+            if let Some((detail, game_dto)) =
+                finalize_room_if_expired(room, &app.hub.config, now_ms, &app.hub.signer)
+            {
+                newly_ended.push((detail, game_dto));
+            }
+            if let Some(v) = room.arbiter_state.as_ref().and_then(|s| s.verdict.clone()) {
+                verdicts.push(v);
+            }
         }
-        if let Some(v) = entry
-            .state
-            .adjudicate_if_expired(&app.config, now_ms, &app.signer)
-        {
-            verdicts.push(v);
-        }
+    }
+    for (detail, game_dto) in newly_ended {
+        app.hub.broadcast_game_detail(&detail).await;
+        app.hub.broadcast_game(&game_dto).await;
     }
     Json(ExpiredSweepResponse { verdicts })
 }
@@ -304,12 +347,12 @@ async fn verify_transcript_handler(
     let mut actions = req.actions;
     actions.sort_by_key(|a| a.round);
     for act in actions {
-        st.ingest_action(act, &app.config, &app.signer)
+        st.ingest_action(act, &app.hub.config, &app.hub.signer)
             .await
             .map_err(map_arbiter_err)?;
         if st.verdict.is_some() {
             break;
         }
     }
-    Ok(Json(st.timer_snapshot(&app.config, now_ms)))
+    Ok(Json(st.timer_snapshot(&app.hub.config, now_ms)))
 }

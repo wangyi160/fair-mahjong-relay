@@ -25,40 +25,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!(
         bind_addr = %config.bind_addr,
         arbiter_address = %signer.address_hex(),
+        account_api_url = ?config.account_api_url,
+        settlement_webhook_url = ?config.settlement_webhook_url,
         crypto_timeout_ms = config.crypto_step_timeout_ms,
         turn_timeout_ms = config.turn_decision_timeout_ms,
         show_ack_timeout_ms = config.show_ack_timeout_ms,
-        "Starting fair-mahjong-relay cryptographic arbiter & timeout engine"
+        "Starting fair-mahjong-relay direct encrypted matchmaking, WebSocket & arbiter hub"
     );
 
     let state = AppState::new(config.clone(), signer);
 
-    // Background watchdog task: proactively evaluates expired match deadlines every second
-    let bg_state = state.clone();
+    // Background watchdog task: proactively evaluates expired match deadlines, broadcasts
+    // terminal rounds over WebSocket, and dispatches signed settlement webhooks every second.
+    let bg_hub = state.hub.clone();
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(1_000));
         loop {
             ticker.tick().await;
-            let now_ms = fair_mahjong_relay::arbiter::state::now_unix_ms();
-            let mut map = bg_state.games.write().await;
-            for entry in map.values_mut() {
-                if entry.state.verdict.is_none() {
-                    if let Some(verdict) = entry.state.adjudicate_if_expired(
-                        &bg_state.config,
-                        now_ms,
-                        &bg_state.signer,
-                    ) {
-                        info!(
-                            game_id = verdict.game_id,
-                            verdict = ?verdict.verdict_kind,
-                            winner = ?verdict.winner,
-                            loser = ?verdict.loser,
-                            payout_mj = verdict.payout_mj,
-                            "Adjudicated expired encrypted match"
-                        );
-                    }
-                }
-            }
+            bg_hub.run_watchdog_tick().await;
         }
     });
 

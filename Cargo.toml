@@ -1,6 +1,6 @@
 [package]
 name = "fair-mahjong-relay"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Open-source cryptographic arbiter & timeout relay for Mental Poker (NIST P-256 SRA) Mahjong matches, with optional TEE (Intel TDX / dstack) attestation."
@@ -9,8 +9,9 @@ keywords = ["mahjong", "mental-poker", "cryptography", "arbiter", "tee"]
 categories = ["cryptography", "game-development", "web-programming::http-server"]
 
 [dependencies]
-axum = "0.7"
+axum = { version = "0.7", features = ["ws"] }
 elliptic-curve = { version = "0.13", features = ["sec1", "arithmetic"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 hex = "0.4"
 k256 = { version = "0.13", features = ["ecdsa", "arithmetic"] }
 p256 = { version = "0.13", features = ["arithmetic"] }
