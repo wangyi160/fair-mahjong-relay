@@ -1442,8 +1442,9 @@ mod tests {
         .await
         .unwrap();
 
-        // P1 submits `show` trying to claim inflated reward 9999!
-        // Real Liaoning score: dandiao (1 fan on pair wait 27) + bimen (1 fan opponent closed) = 2 fan -> 2^2 = 4 units!
+        // P1 (dealer / 庄家) submits `show` trying to claim inflated reward 9999!
+        // Real Liaoning score: dandiao (1 fan on pair wait 27) + bimen (1 fan opponent closed)
+        // + zhuangjia (1 fan dealer) = 3 fan -> 2^3 = 8 units!
         game.ingest_action(
             ActionSubmission {
                 round: 5,
@@ -1467,14 +1468,24 @@ mod tests {
 
         assert!(game.verdict.is_none()); // waiting up to show_ack_timeout_ms for P2 `hu`
 
+        let preview = game
+            .adjudicate_preview_show_score()
+            .expect("verified show score cached");
+        assert!(preview
+            .reward_datas
+            .iter()
+            .any(|r| r.action == "zhuangjia" && r.reward == 1));
+        assert_eq!(preview.fan, Some(3));
+        assert_eq!(preview.reward, 8);
+
         // Suppose P2 rage-quits and NEVER sends `hu`! After 8s, arbiter auto-finalizes P1's verified win!
         let verdict = game
             .adjudicate_if_expired(&cfg, 1_500 + 8_500, &arbiter)
             .expect("should auto-finalize verified show");
         assert_eq!(verdict.verdict_kind, VerdictKind::VerifiedWin);
         assert_eq!(verdict.winner.as_deref(), Some("0x04p1"));
-        assert_eq!(verdict.reward_units, 4); // Authoritative 4 (2^2), NOT client's fake 9999!
-        assert_eq!(verdict.payout_mj, 20); // 4 * stake(5) = 20 MJ
+        assert_eq!(verdict.reward_units, 8); // Authoritative 8 (2^3), NOT client's fake 9999!
+        assert_eq!(verdict.payout_mj, 40); // 8 * stake(5) = 40 MJ
 
         // Verify arbiter's EIP-191 attestation signature recovers to arbiter's exact address
         let digest = crate::crypto::secp::eip191_digest_utf8_len(&verdict.attestation.message);

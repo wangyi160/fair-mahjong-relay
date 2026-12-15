@@ -271,6 +271,12 @@ pub fn score_liaoning(ctx: &ScoreContext) -> VerifiedScore {
             reward: 1,
         });
     }
+    // Liaoning dealer rule (庄家输赢均 +1 番): in 2-player encrypted tables,
+    // either the winner is dealer (`ctx.is_dealer`) or the losing opponent is dealer.
+    reward_datas.push(RewardDatum {
+        action: "zhuangjia".to_string(),
+        reward: 1,
+    });
 
     let fan: u64 = reward_datas
         .iter()
